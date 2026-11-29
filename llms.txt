@@ -15,6 +15,7 @@
   - `POST /api/v1/remember` — persist a durable fact with provenance & idempotency
   - `POST /api/v1/topics/bind` — bind a `chat_id`, `repo_url`, or `workspace_path` to an existing topic
   - `POST /api/v1/dream` — consolidate a topic (`dry_run: true` recommended before applying)
+  - `POST /api/v1/core/dream` — consolidate shared Core / WhoAmI across all active topics (admin only)
 - Human Studio UI: `/studio` (API key or environment token; WeChat SSO when configured). Administrators manage topics, bindings, Core / WhoAmI and the recycle bin inline; the **接入与密钥** tab creates keys and generates current-origin client snippets. Read/write users keep read-only management surfaces.
 - This guide: `GET /llms.txt` (public, no auth required)
 
@@ -22,10 +23,11 @@
 
 - `read`: `whoami`, `list_topics`, `recall`, and read-only Panel views/recall planning.
 - `write`: read access plus `remember`, `bind_topic`, `dream`; no Panel administrative mutations.
-- `admin`: full access including key management. SSO and `HERMES_TOPIC_MEMORY_PANEL_TOKEN` remain administrators.
+- `admin`: full access including key management and cross-topic `core_dream`. SSO and `HERMES_TOPIC_MEMORY_PANEL_TOKEN` remain administrators.
 - Admin `GET /api/keys` lists public metadata. `POST /api/keys` accepts `name`, `role`, optional non-empty `allowed_topics`, optional positive `expires_in_days`; its `201` response reveals `secret` once. `POST /api/keys/{key_id}/revoke` is idempotent and returns the public key record.
 - Secrets are `htm_` plus 32 URL-safe random characters. Private storage keeps only SHA-256 hashes/prefixes; expired/revoked keys fail authentication. Last-use persistence is throttled to 60 seconds.
 - Omit `allowed_topics` for all topics, or supply topic IDs. Listings/automatic recall candidates are restricted before reading; IDs/aliases/context outside scope fail with `403 topic_forbidden`. Role denials use `403 forbidden`; MCP returns a tool error. Core / WhoAmI remains shared.
+- `core_dream` is explicitly cross-topic: administrators scan all active topics even when their key has `allowed_topics`. Read/write keys are denied before any topic scan or model call. Its detailed report is not included in the topic-only `GET /api/dreams` listing.
 - `GET /api/auth/me` includes authenticated `actor`, `role`, `key_id`. Ledger events, key changes, and denials identify the caller without tokens.
 - Keep keys in the client's secret environment. Dismissal/logout removes the creation secret from Studio's displayed configurations; it is never saved to browser storage.
 
@@ -61,6 +63,16 @@ All tools are discovered via `tools/list` on `POST /mcp` (`protocolVersion: "202
 6. `dream`
    - Optional: `topic` (string), `dry_run` (boolean, default `false`), `force` (boolean)
    - Consolidates duplicates, resolves contradictions, prunes noise, and refreshes catalog summaries. Always preview with `dry_run: true` first before committing.
+   - Long canonical topic bodies are processed in lossless bounded Markdown chunks, preferring heading/line boundaries and splitting oversized lines rather than truncating them. Each Dream model request defaults to a 240-second timeout; set server-side `HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS` to a positive finite number of seconds to override it. Interactive Reader / Recall timeouts are unchanged.
+
+7. `core_dream` (admin only)
+   - Optional only: `dry_run` (strict boolean, default `false`), `force` (strict boolean, default `false`); no topic argument.
+   - Extracts durable owner-level identity, preferences, and global constraints from all active topics into shared Core / WhoAmI, at most 4000 characters. Core is visible to all authenticated roles: never promote project-specific/private details, credentials, paths, or transient incidents; uncertain owner-level inferences must not become shared facts.
+   - Preview through REST with `POST /api/v1/core/dream` and `{"dry_run":true}` or MCP `tools/call` with `{"name":"core_dream","arguments":{"dry_run":true}}`. Review `changes`, the unified `diff`, `proposed_body`, `before_chars` → `after_chars`, and `source_topics_count` before applying.
+   - Confirmed apply uses `{"dry_run":false,"force":true}` on the same route/tool. Studio provides admin-only preview and apply controls. Apply initializes Core when absent or creates a new Core version when changed; concurrent manual edits are protected by version/fingerprint preconditions.
+   - The flat report includes `status`, `before_version`, `after_version`, `before_chars`, `after_chars`, `source_topics_count`, `changes`, `diff`, `proposed_body` (preview only, otherwise `null`), `dry_run`, `corpus_watermark`, `created_at`, and sanitized `error`. Uninitialized versions are `null`. Statuses are `initialized`, `consolidated`, `no_change`, `dry_run`, `skipped_no_changes`, or `error`.
+   - The committed watermark includes the sorted active-topic ID/version/fingerprint snapshot and current Core version/fingerprint. An unchanged subsequent run returns `skipped_no_changes` without a model call unless `force:true`; preview/error reports never advance the committed watermark. A successful commit uses the original topic snapshot plus post-commit Core, so concurrent topic changes remain detectable.
+   - One `core_dream` activity event records status, versions, character counts, source-topic count, and preview/force flags, never proposed bodies, diffs, or secrets.
 
 ## Client Configuration Snippets
 

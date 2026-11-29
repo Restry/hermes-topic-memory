@@ -28,7 +28,7 @@ _ANSWER = "ACTIVITY_CAPSULE_PRIVATE_73bc"
 _BACKEND = "ACTIVITY_BACKEND_PRIVATE_84cd"
 _SSO_SECRET = "ACTIVITY_SSO_SECRET_PRIVATE_95de"
 _ACTIONS = (
-    "recall", "remember", "dream", "bind_topic", "list_topics", "whoami",
+    "recall", "remember", "dream", "core_dream", "bind_topic", "list_topics", "whoami",
     "topic_create", "topic_edit", "topic_append", "topic_rollback", "topic_archive",
     "topic_restore", "topic_trash", "topic_delete", "core_init", "core_edit",
     "core_rollback", "auth_failed", "sso_login", "sso_logout",

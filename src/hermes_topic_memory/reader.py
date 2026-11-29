@@ -27,6 +27,7 @@ class ReaderRequest:
     question: str
     correction_of: str | None = None
     evidence_capsule: str | None = None
+    timeout_override: float | None = None
 
     @property
     def prompt(self) -> str:
@@ -103,7 +104,8 @@ class OpenAICompatibleReader:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        raw = self._transport(Request(url, data=payload, headers=headers), self.timeout)
+        timeout = self.timeout if request.timeout_override is None else request.timeout_override
+        raw = self._transport(Request(url, data=payload, headers=headers), timeout)
         try:
             value = json.loads(raw)
             choice = value["choices"][0]

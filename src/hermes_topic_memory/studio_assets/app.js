@@ -71,6 +71,7 @@
       editor: null,
       rollback: null,
       coreBusy: false,
+      coreDream: null,
       recycleItems: [],
       recycleLoaded: false,
       recycleBusy: null,
@@ -95,6 +96,11 @@
   const dreamStatusLabels = {
     consolidated: "已换版", no_change: "无变更", dry_run: "预览未写入",
     skipped_no_new_evidence: "无新证据", aborted_concurrent_write: "并发写入已中止", error: "失败",
+  };
+  const coreDreamStatusLabels = {
+    dry_run: "Core Dream 预览 · 尚未写入", consolidated: "Core Dream 已生成新版本",
+    initialized: "Core Dream 已初始化", no_change: "Core Dream 无正文变更",
+    skipped_no_changes: "主题与 Core 均无新变化，已跳过", error: "Core Dream 失败",
   };
   const dateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
     year: "numeric", month: "2-digit", day: "2-digit",
@@ -1840,7 +1846,7 @@
     if (admin.editor && admin.editor.pending) admin.editor = null;
     if (admin.rollback && admin.rollback.pending) admin.rollback = null;
     $("recycle-list").setAttribute("aria-busy", "false");
-    syncAdminControls();
+    clearCoreDream({ restoreFocus: false, force: true });
   }
 
   function clearAdminSession() {
@@ -1876,6 +1882,8 @@
     const admin = state.admin;
     const canManage = state.role === "admin";
     const present = Boolean(admin.core && admin.core.present);
+    const dream = admin.coreDream;
+    const applicable = Boolean(dream && !dream.consumed && coreDreamCanApply(dream.report));
     const busy = admin.loading || admin.coreBusy || Boolean(admin.recycleBusy);
     setAdminHidden("admin-permission-note", canManage);
     setAdminHidden("recycle-bin-section", !canManage);
@@ -1885,6 +1893,10 @@
     setAdminHidden("core-body", Boolean(canManage && admin.editor));
     setAdminHidden("btn-core-rollback", !canManage || !present || admin.selectedVersion === "current" || Boolean(admin.editor));
     setAdminHidden("core-rollback-confirm", !canManage || !admin.rollback);
+    setAdminHidden("btn-core-dream-preview", !canManage);
+    setAdminHidden("core-dream-preview", !canManage || !dream);
+    setAdminHidden("core-dream-spinner", !canManage || !dream || !dream.busy);
+    setAdminHidden("btn-core-dream-apply", !canManage || !dream || (!applicable && !dream.applying));
     setAdminHidden("recycle-empty", !canManage || !admin.recycleLoaded || admin.recycleItems.length > 0);
     $("btn-admin-refresh").disabled = busy;
     $("btn-core-initialize").disabled = busy;
@@ -1897,6 +1909,12 @@
     $("btn-core-rollback").disabled = busy;
     $("btn-core-rollback-confirm").disabled = !canManage || busy || !admin.rollback || admin.rollback.pending;
     $("btn-core-rollback-cancel").disabled = admin.coreBusy;
+    $("btn-core-dream-preview").disabled = !canManage || busy || Boolean(admin.editor) || Boolean(admin.rollback);
+    $("btn-core-dream-close").disabled = !canManage || admin.coreBusy;
+    $("btn-core-dream-apply").disabled = !canManage || busy || !applicable;
+    $("btn-core-dream-apply").textContent = dream && dream.applying ? "正在应用 Core…" : "确认应用此 Core 版本";
+    $("btn-core-dream-preview").setAttribute("aria-expanded", String(Boolean(canManage && dream)));
+    $("core-dream-preview").setAttribute("aria-busy", String(Boolean(dream && dream.busy)));
     $("btn-core-edit").setAttribute("aria-expanded", String(Boolean(canManage && admin.editor && admin.editor.mode === "replace")));
     $("btn-core-initialize").setAttribute("aria-expanded", String(Boolean(canManage && admin.editor && admin.editor.mode === "initialize")));
     $("btn-core-rollback").setAttribute("aria-expanded", String(Boolean(canManage && admin.rollback)));
@@ -1987,6 +2005,7 @@
     const viewId = admin.viewId;
     if (!adminViewCurrent(sessionId, viewId)) return true;
     if (admin.coreBusy || admin.recycleBusy) return true;
+    clearCoreDream({ restoreFocus: false });
     if (admin.controller) admin.controller.abort();
     const controller = new AbortController();
     admin.controller = controller;
@@ -2045,6 +2064,7 @@
   async function beginCoreEdit(mode) {
     const admin = state.admin;
     if (state.role !== "admin" || state.activeTab !== "admin" || admin.loading || admin.coreBusy || admin.recycleBusy || admin.editor) return;
+    clearCoreDream({ restoreFocus: false });
     const sessionId = admin.sessionId;
     const viewId = admin.viewId;
     const requestId = ++admin.actionRequestId;
@@ -2096,6 +2116,7 @@
     const requestId = ++admin.versionRequestId;
     admin.selectedVersion = value;
     if (!preserveRollback) {
+      clearCoreDream({ restoreFocus: false });
       admin.actionRequestId += 1;
       admin.rollback = null;
     }
@@ -2131,6 +2152,7 @@
   async function beginCoreRollback() {
     const admin = state.admin;
     if (state.role !== "admin" || state.activeTab !== "admin" || admin.loading || admin.coreBusy || admin.editor || admin.selectedVersion === "current") return;
+    clearCoreDream({ restoreFocus: false });
     const sessionId = admin.sessionId;
     const viewId = admin.viewId;
     const requestId = ++admin.actionRequestId;
@@ -2220,6 +2242,119 @@
       expected_fingerprint: rollback.baseline.fingerprint,
       confirmation: "Core / WhoAmI",
     });
+  }
+
+  function coreDreamCanApply(report) {
+    return Boolean(report && report.status === "dry_run" && report.dry_run === true && report.diff);
+  }
+
+  function clearCoreDream({ restoreFocus = true, force = false } = {}) {
+    if (state.admin.coreBusy && !force) return;
+    state.admin.coreDream = null;
+    for (const id of ["core-dream-metrics", "core-dream-changes", "core-dream-diff"]) clearNode($(id));
+    $("core-dream-status").textContent = "Core Dream 预览";
+    setAdminError("core-dream-error", "");
+    syncAdminControls();
+    if (restoreFocus && state.activeTab === "admin" && state.role === "admin") $("btn-core-dream-preview").focus();
+  }
+
+  function renderCoreDream(report) {
+    const dream = state.admin.coreDream;
+    if (!dream || state.role !== "admin") return;
+    dream.report = report;
+    $("core-dream-status").textContent = coreDreamStatusLabels[report.status] || "Core Dream 结果";
+    const metrics = $("core-dream-metrics");
+    clearNode(metrics);
+    metrics.appendChild(makePill((report.before_chars ?? 0) + " → " + (report.after_chars ?? 0) + " 字符", "pill-purple"));
+    metrics.appendChild(makePill((report.source_topics_count ?? 0) + " 个来源主题", "pill-blue"));
+    if (report.before_version != null) metrics.appendChild(makePill("提炼前 v" + report.before_version));
+    if (!report.dry_run && report.after_version != null) metrics.appendChild(makePill("提炼后 v" + report.after_version, "pill-green"));
+    const changes = $("core-dream-changes");
+    clearNode(changes);
+    for (const change of Array.isArray(report.changes) ? report.changes : []) {
+      const item = document.createElement("li");
+      item.textContent = String(change);
+      changes.appendChild(item);
+    }
+    if (!changes.firstChild) {
+      const item = document.createElement("li");
+      item.textContent = report.status === "dry_run" ? "请核对下方正文差异后再确认应用。" : report.status === "error" ? "提炼未完成，请查看错误提示。" : "无需修改 Core 正文。";
+      changes.appendChild(item);
+    }
+    renderDiff($("core-dream-diff"), report.diff || "");
+    setAdminError("core-dream-error", report.status === "error" ? "自动提炼失败：" + (report.error || "服务未返回可应用的 Core 版本") + "。请刷新后重新预览。" : "");
+  }
+
+  async function runCoreDream(dryRun = true) {
+    const admin = state.admin;
+    if (state.role !== "admin" || state.activeTab !== "admin" || admin.loading || admin.coreBusy || admin.recycleBusy || admin.editor || admin.rollback) return false;
+    const previous = admin.coreDream;
+    if (!dryRun && (!previous || previous.consumed || !coreDreamCanApply(previous.report))) return false;
+    const sessionId = admin.sessionId;
+    const viewId = admin.viewId;
+    const dream = dryRun ? { report: null, busy: false, applying: false, consumed: false } : previous;
+    admin.coreDream = dream;
+    dream.busy = true;
+    dream.applying = !dryRun;
+    dream.consumed = !dryRun;
+    admin.coreBusy = true;
+    admin.versionRequestId += 1;
+    admin.selectedVersion = "current";
+    $("core-version-select").value = "current";
+    if (admin.core && admin.core.present) renderPrettyMarkdown($("core-body"), admin.currentBody);
+    else $("core-body").textContent = "尚无核心记忆。";
+    if (dryRun) {
+      for (const id of ["core-dream-metrics", "core-dream-changes", "core-dream-diff"]) clearNode($(id));
+    }
+    setAdminError("core-dream-error", "");
+    $("core-dream-status").textContent = dryRun ? "正在跨主题提炼 Core，预览不会写入…" : "正在应用 Core Dream，完成后将读回最新版本…";
+    syncAdminControls();
+    const current = () => admin.coreDream === dream && adminViewCurrent(sessionId, viewId) && state.role === "admin";
+    let reportReceived = false;
+    try {
+      const report = await api("/api/v1/core/dream", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(dryRun ? { dry_run: true } : { dry_run: false, force: true }),
+      });
+      if (sessionId !== admin.sessionId || state.role !== "admin") return false;
+      reportReceived = true;
+      if (current()) renderCoreDream(report);
+      if (!dryRun) {
+        const [coreRead, logsRead] = await Promise.allSettled([current() ? readCoreSnapshot() : null, refreshLogs()]);
+        if (!current()) return false;
+        if (coreRead.status === "rejected") throw coreRead.reason;
+        renderCoreSnapshot(coreRead.value);
+        setAdminError("core-error", "");
+        if (logsRead.status === "rejected" || !logsRead.value) {
+          const message = $("core-dream-error").textContent;
+          setAdminError("core-dream-error", (message ? message + " " : "") + "最新 Core 已读回，但流水刷新失败。请在运行流水页重试，不要重复应用。");
+        }
+      }
+      return current() && report.status !== "error";
+    } catch (err) {
+      if (!current()) return false;
+      if (err.status === 401) {
+        showGate();
+        return false;
+      }
+      dream.consumed = true;
+      const message = err.status === 403 ? "当前账号没有自动提炼权限，请使用管理账号。"
+        : reportReceived ? "自动提炼请求已完成，但最新 Core 状态读取失败。请刷新确认结果，不要重复应用。"
+          : dryRun ? "自动提炼预览失败：" + err.message + "。请重试。"
+            : "自动提炼应用结果尚未确认：" + err.message + "。请刷新 Core 后重新预览，不要重复应用。";
+      $("core-dream-status").textContent = reportReceived ? "Core Dream 读回未完成" : dryRun ? "Core Dream 预览失败" : "Core Dream 应用结果待确认";
+      setAdminError("core-dream-error", message);
+      if (!dryRun && !reportReceived) await refreshLogs();
+      return false;
+    } finally {
+      if (sessionId === admin.sessionId) {
+        dream.busy = false;
+        dream.applying = false;
+        admin.coreBusy = false;
+        syncAdminControls();
+        if (!adminViewCurrent(sessionId, viewId) && state.activeTab === "admin") refreshAdmin();
+      }
+    }
   }
 
   function renderRecycleList() {
@@ -2393,6 +2528,15 @@
   $("btn-admin-refresh").addEventListener("click", refreshAdmin);
   $("btn-core-initialize").addEventListener("click", () => beginCoreEdit("initialize"));
   $("btn-core-edit").addEventListener("click", () => beginCoreEdit("replace"));
+  $("btn-core-dream-preview").addEventListener("click", () => runCoreDream(true));
+  $("btn-core-dream-apply").addEventListener("click", () => runCoreDream(false));
+  $("btn-core-dream-close").addEventListener("click", () => clearCoreDream());
+  $("core-dream-preview").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !state.admin.coreBusy) {
+      event.preventDefault();
+      clearCoreDream();
+    }
+  });
   $("core-editor-form").addEventListener("submit", (event) => {
     event.preventDefault();
     saveCoreEdit();

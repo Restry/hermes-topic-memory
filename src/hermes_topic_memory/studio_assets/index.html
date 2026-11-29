@@ -296,6 +296,7 @@
                   <option value="core_init">初始化核心记忆</option>
                   <option value="core_edit">编辑核心记忆</option>
                   <option value="core_rollback">回滚核心记忆</option>
+                  <option value="core_dream">Core 自动提炼</option>
                   <option value="auth_failed">认证失败</option>
                   <option value="sso_login">SSO 登录</option>
                   <option value="sso_logout">SSO 退出</option>
@@ -468,7 +469,7 @@
 
         <!-- Tab 5: Core / WhoAmI and Recycle Bin -->
         <div id="panel-admin" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-admin" tabindex="0" hidden>
-          <p id="admin-permission-note" class="permission-note hidden" hidden>当前账号仅可阅读 Core / WhoAmI；初始化、编辑、回滚与回收站管理需要管理权限。</p>
+          <p id="admin-permission-note" class="permission-note hidden" hidden>当前账号仅可阅读 Core / WhoAmI；自动提炼、初始化、编辑、回滚与回收站管理需要管理权限。</p>
           <section class="admin-card" aria-labelledby="core-heading">
             <div class="admin-card-head">
               <div>
@@ -476,6 +477,7 @@
                 <p class="muted small">跨主题核心记忆 · 最多 4000 字符，修改会保留历史版本。</p>
               </div>
               <div class="action-row">
+                <button id="btn-core-dream-preview" class="btn btn-purple-outline btn-sm hidden" type="button" aria-controls="core-dream-preview" aria-expanded="false" hidden>自动提炼预览 (Core Dream)</button>
                 <button id="btn-core-edit" class="btn btn-ghost btn-sm hidden" type="button" aria-controls="core-editor-form" aria-expanded="false" hidden>编辑正文</button>
                 <button id="btn-admin-refresh" class="btn btn-ghost btn-sm" type="button">刷新 Core 与回收站</button>
               </div>
@@ -484,6 +486,23 @@
             <div id="core-meta" class="meta-row"></div>
             <p id="core-error" class="admin-error hidden" role="alert" hidden></p>
             <button id="btn-core-initialize" class="btn btn-primary btn-sm hidden" type="button" aria-controls="core-editor-form" aria-expanded="false" hidden>初始化 Core / WhoAmI</button>
+            <section id="core-dream-preview" class="dream-box hidden" role="region" aria-labelledby="core-dream-status" aria-describedby="core-dream-help" aria-busy="false" hidden>
+              <div class="admin-card-head">
+                <div class="dream-title-wrap">
+                  <span id="core-dream-spinner" class="spinner hidden" aria-hidden="true" hidden></span>
+                  <strong id="core-dream-status" role="status" aria-live="polite">Core Dream 预览</strong>
+                </div>
+                <button id="btn-core-dream-close" class="btn btn-ghost btn-xs" type="button">收起</button>
+              </div>
+              <p id="core-dream-help" class="small">预览不会写入。确认后将按最新主题重新提炼并生成 Core 版本，历史保留。</p>
+              <div id="core-dream-metrics" class="meta-row"></div>
+              <ul id="core-dream-changes" class="change-list"></ul>
+              <div id="core-dream-diff" class="diff-view" role="region" aria-label="Core Dream 正文差异" tabindex="0"></div>
+              <p id="core-dream-error" class="admin-error hidden" role="alert" hidden></p>
+              <div class="action-row">
+                <button id="btn-core-dream-apply" class="btn btn-primary btn-sm hidden" type="button" hidden disabled>确认应用此 Core 版本</button>
+              </div>
+            </section>
             <form id="core-editor-form" class="admin-editor hidden" hidden>
               <label for="core-editor-body">Core / WhoAmI 正文</label>
               <textarea id="core-editor-body" name="body" rows="10" required aria-describedby="core-editor-help core-editor-status"></textarea>

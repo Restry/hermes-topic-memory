@@ -6,14 +6,22 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.request import Request
+
+import pytest
 
 from hermes_topic_memory import cli
 from hermes_topic_memory.cache import QuestionCache
-from hermes_topic_memory.dream import DreamConsolidator
+from hermes_topic_memory.dream import (
+    DreamConsolidator,
+    _dream_timeout_seconds,
+    _split_markdown_chunks,
+)
+from hermes_topic_memory.evidence import EvidenceLedger
 from hermes_topic_memory.engine import RecallEngine
 from hermes_topic_memory.panel_app import PanelApplication
 from hermes_topic_memory.panel_server import TopicMemoryPanelServer
-from hermes_topic_memory.reader import ReaderRequest, ReaderResponse
+from hermes_topic_memory.reader import OpenAICompatibleReader, ReaderRequest, ReaderResponse
 from hermes_topic_memory.remember import RememberService
 from hermes_topic_memory.router import TopicRegistry
 from hermes_topic_memory.store import FileTopicStore
@@ -180,6 +188,9 @@ def test_dream_dry_run_then_commit_updates_body_cache_and_summary(tmp_path: Path
     forced = consolidator.dream_topic("infra", force=True)
     assert forced.status == "no_change"
     assert len(model.calls) == calls_before + 1
+    dream_calls = [call for call in model.calls if "DREAM MEMORY CONSOLIDATION RULES:" in call.prefix]
+    assert all(call.timeout_override == _dream_timeout_seconds() for call in dream_calls)
+    assert all(call.timeout_override is None for call in model.calls if call not in dream_calls)
 
 
 def test_dream_aborts_safely_on_concurrent_remember(tmp_path: Path) -> None:
@@ -277,3 +288,427 @@ def test_context_free_recall_auto_routes_via_catalog_and_dream_http_cli(
     finally:
         srv.shutdown()
         srv.server_close()
+        t.join(timeout=5)
+
+
+def _dream_response(
+    body: str = "",
+    *,
+    action: str = "consolidate",
+    changes: tuple[str, ...] = ("Condensed ephemeral notes",),
+    pruned_count: int = 1,
+    merged_count: int = 0,
+) -> ReaderResponse:
+    return ReaderResponse(
+        answer=json.dumps(
+            {
+                "action": action,
+                "summary": "Durable deployment and operating constraints",
+                "new_body": body,
+                "changes": list(changes),
+                "pruned_count": pruned_count,
+                "merged_count": merged_count,
+                "conflicts_resolved": 0,
+            },
+            ensure_ascii=False,
+        ),
+        model="deterministic-dream-model",
+    )
+
+
+def _request_body(request: ReaderRequest) -> str:
+    return request.prefix.split("CURRENT MEMORY:\n", 1)[1].split("\nEND CURRENT MEMORY", 1)[0]
+
+
+class _ChunkDreamModel:
+    def __init__(self, *, handler=None) -> None:
+        self.calls: list[ReaderRequest] = []
+        self.handler = handler
+
+    def read(self, request: ReaderRequest) -> ReaderResponse:
+        self.calls.append(request)
+        if self.handler is not None:
+            response = self.handler(request)
+            if response is not None:
+                return response
+        # Realistic compact Markdown output retains every labeled durable fact.
+        facts = list(dict.fromkeys(
+            "- KEY-" + line.split("KEY-", 1)[1]
+            for line in request.prefix.splitlines()
+            if "KEY-" in line
+        ))
+        assert facts, "fixture expected a durable fact in this pass"
+        final = "FINAL MERGE PASS:" in request.prefix
+        return _dream_response(
+            "\n".join(facts) + "\n",
+            changes=("Merged chunk facts",) if final else ("Condensed ephemeral notes",),
+            pruned_count=0 if final else 1,
+            merged_count=1 if final else 0,
+        )
+
+
+def _seed_long_topic(root: Path) -> str:
+    sections: list[str] = []
+    for index in range(1, 4):
+        section = (
+            f"# Operating area {index}\n"
+            f"- KEY-{index}: durable constraint {index}; preserve identifier DEPLOY-{index}.\n"
+        )
+        chatter = "- Build log: temporary progress and repeated diagnostic chatter.\n"
+        section += chatter * ((17_100 - len(section)) // len(chatter) + 1)
+        sections.append(section)
+    body = "".join(sections)
+    assert len(body) > 51_000
+    TopicAdminService(root).create_topic("long", "Long operating topic", (), body)
+    return body
+
+
+@pytest.mark.parametrize("configured", [None, 37.5])
+def test_reader_timeout_override_and_interactive_fallback(configured: float | None) -> None:
+    captured: list[float] = []
+
+    def transport(_request: Request, timeout: float) -> bytes:
+        captured.append(timeout)
+        return b'{"model":"timeout-fixture","choices":[{"message":{"content":"grounded"}}]}'
+
+    kwargs = {} if configured is None else {"timeout": configured}
+    reader = OpenAICompatibleReader(
+        endpoint="http://reader.invalid/v1", model="timeout-fixture", transport=transport, **kwargs
+    )
+    assert reader.read(ReaderRequest("memory\n", "recall?")).answer == "grounded"
+    reader.read(ReaderRequest("memory\n", "dream?", timeout_override=240.0))
+    reader.read(ReaderRequest("memory\n", "recall again?"))
+    assert captured == [60.0 if configured is None else configured, 240.0,
+                        60.0 if configured is None else configured]
+
+
+@pytest.mark.parametrize("value", [None, "", "garbage", "0", "-5", "nan", "inf", "-inf"])
+def test_dream_timeout_rejects_nonpositive_or_nonfinite_env(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", value)
+    assert _dream_timeout_seconds() == 240.0
+
+
+@pytest.mark.parametrize("value,expected", [("315.5", 315.5), (" 480 ", 480.0)])
+def test_dream_timeout_uses_positive_finite_env(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: float
+) -> None:
+    monkeypatch.setenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", value)
+    assert _dream_timeout_seconds() == expected
+
+
+@pytest.mark.parametrize("body,limit", [
+    ("", 18_000),
+    ("# A\nfirst\n# B\nsecond\n", 14),
+    ("short\nnext\nlast", 7),
+    ("无换行" * 20_000, 18_000),
+    (" \r\n" + "x" * 18_050 + "\r\n尾\n", 18_000),
+    ("# A\n" + "x" * 36_050 + "\n# B\nlast\n", 18_000),
+    ("a\nb\n", 1),
+])
+def test_markdown_chunks_are_bounded_nonempty_and_lossless(body: str, limit: int) -> None:
+    chunks = _split_markdown_chunks(body, limit)
+    assert "".join(chunks) == body
+    assert all(0 < len(chunk) <= limit for chunk in chunks)
+    if not body:
+        assert chunks == ()
+
+
+def test_markdown_chunks_prefer_heading_then_line_boundaries() -> None:
+    assert _split_markdown_chunks("# A\nfirst\n# B\nsecond\n", 14)[0] == "# A\nfirst\n"
+    assert _split_markdown_chunks("first\nsecond\nthird", 11)[0] == "first\n"
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_markdown_chunks_reject_invalid_limits(limit: Any) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        _split_markdown_chunks("body", limit)
+
+
+def test_large_dream_preserves_key_facts_with_one_commit_and_timeout_on_all_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", "345.5")
+    original = _seed_long_topic(tmp_path)
+    model = _ChunkDreamModel()
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "consolidated"
+    assert (report.before_version, report.after_version) == (1, 2)
+    assert report.before_chars == len(original)
+    assert report.after_chars < 1_000
+    for index in range(1, 4):
+        assert f"KEY-{index}:" in memory.body
+        assert f"DEPLOY-{index}" in memory.body
+    chunk_calls = [call for call in model.calls if "CHUNK PASS " in call.prefix]
+    assert len(chunk_calls) == 3
+    assert all(len(_request_body(call)) <= 18_000 for call in chunk_calls)
+    assert "".join(_request_body(call) for call in chunk_calls) == original
+    assert len(model.calls) == 4
+    assert "FINAL MERGE PASS:" in model.calls[-1].prefix
+    assert all(call.timeout_override == 345.5 for call in model.calls)
+    assert all(original not in call.prefix for call in model.calls)
+    assert (report.pruned_count, report.merged_count) == (3, 1)
+    assert report.changes == ("Condensed ephemeral notes", "Merged chunk facts")
+    assert (tmp_path / "topics/long/versions/1-memory.md").read_text() == original
+    assert len(list((tmp_path / "topics/long/versions").glob("*-memory.md"))) == 1
+    assert DreamConsolidator(tmp_path, model).dream_topic("long").status == "skipped_no_new_evidence"
+    assert len(model.calls) == 4
+
+
+def test_large_dream_final_no_change_keeps_compacted_intermediate(tmp_path: Path) -> None:
+    original = _seed_long_topic(tmp_path)
+
+    def handler(request: ReaderRequest) -> ReaderResponse | None:
+        if "FINAL MERGE PASS:" in request.prefix:
+            return _dream_response("ignored no_change body", action="no_change", pruned_count=99)
+        return None
+
+    model = _ChunkDreamModel(handler=handler)
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "consolidated"
+    assert memory.body == _request_body(model.calls[-1])
+    assert memory.body != original
+    assert "ignored no_change body" not in memory.body
+    assert report.pruned_count == 3
+    assert all(f"KEY-{index}:" in memory.body for index in range(1, 4))
+
+
+def test_large_dream_no_change_chunks_leave_original_and_version_exactly(tmp_path: Path) -> None:
+    original = _seed_long_topic(tmp_path)
+    model = _ChunkDreamModel(handler=lambda request: _dream_response(
+        "ignored", action="no_change", pruned_count=99
+    ))
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "no_change"
+    assert memory.body == original
+    assert memory.metadata.version == 1
+    assert report.after_chars == len(original)
+    assert (report.pruned_count, report.merged_count, report.conflicts_resolved) == (0, 0, 0)
+    assert report.changes == ()
+    assert len(model.calls) == 3
+    assert not list((tmp_path / "topics/long/versions").glob("*-memory.md"))
+
+
+def test_large_dream_mixed_no_change_retains_large_fragment_without_unbounded_final(
+    tmp_path: Path,
+) -> None:
+    original = _seed_long_topic(tmp_path)
+    chunks = _split_markdown_chunks(original, 18_000)
+
+    def handler(request: ReaderRequest) -> ReaderResponse | None:
+        if "CHUNK PASS 1/" in request.prefix or "CHUNK PASS 2/" in request.prefix:
+            return _dream_response("", action="no_change", pruned_count=99)
+        return None
+
+    model = _ChunkDreamModel(handler=handler)
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "consolidated"
+    assert memory.body.startswith(chunks[0] + chunks[1])
+    assert len(memory.body) > 25_000
+    assert all(f"KEY-{index}:" in memory.body for index in range(1, 4))
+    assert report.pruned_count == 1
+    assert len(model.calls) == 3
+    assert all(len(_request_body(call)) <= 18_000 for call in model.calls)
+
+
+@pytest.mark.parametrize("failing_pass", ["CHUNK PASS 1/", "CHUNK PASS 2/", "FINAL MERGE PASS:"])
+def test_large_dream_partial_failure_preserves_original_and_retry_watermark(
+    tmp_path: Path, failing_pass: str
+) -> None:
+    original = _seed_long_topic(tmp_path)
+
+    def handler(request: ReaderRequest) -> ReaderResponse | None:
+        if failing_pass in request.prefix:
+            raise RuntimeError("deterministic model failure")
+        return None
+
+    failing_model = _ChunkDreamModel(handler=handler)
+    report = DreamConsolidator(tmp_path, failing_model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "error"
+    assert report.error == "deterministic model failure"
+    assert memory.body == original
+    assert memory.metadata.version == 1
+    assert not list((tmp_path / "topics/long/versions").glob("*-memory.md"))
+    good_model = _ChunkDreamModel()
+    assert DreamConsolidator(tmp_path, good_model).dream_topic("long").status == "consolidated"
+    assert good_model.calls
+
+
+def test_large_dream_aborts_on_concurrent_update_after_all_chunk_reads(tmp_path: Path) -> None:
+    original = _seed_long_topic(tmp_path)
+
+    def handler(request: ReaderRequest) -> ReaderResponse | None:
+        if "FINAL MERGE PASS:" in request.prefix:
+            RememberService(tmp_path).remember(
+                "long", "KEY-CONCURRENT: production port is 8443.",
+                source_agent="test", idempotency_key="concurrent-long",
+            )
+        return None
+
+    model = _ChunkDreamModel(handler=handler)
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "aborted_concurrent_write"
+    assert (report.before_version, report.after_version) == (1, 2)
+    assert memory.body.startswith(original)
+    assert "KEY-CONCURRENT: production port is 8443." in memory.body
+
+
+def _append_test_evidence(root: Path, fact: str, index: int) -> None:
+    memory = FileTopicStore(root).get_topic("long")
+    EvidenceLedger(root).append_remember(
+        "long", fact, source_agent="test", source_session=None,
+        idempotency_key=f"evidence-{index}", reason=None,
+        topic_version=memory.metadata.version,
+        topic_fingerprint=memory.metadata.content_fingerprint,
+        created_at=f"2026-11-29T00:{index // 60:02d}:{index % 60:02d}Z",
+    )
+
+
+def test_large_dream_processes_all_evidence_not_only_last_200_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", "420")
+    _seed_long_topic(tmp_path)
+    for index in range(205):
+        _append_test_evidence(tmp_path, f"KEY-EVIDENCE-{index}: retain durable decision {index}.", index)
+    model = _ChunkDreamModel()
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "consolidated"
+    assert report.evidence_count == 205
+    assert memory.metadata.version == 2
+    evidence_calls = [call for call in model.calls if "EVIDENCE PASS " in call.prefix]
+    assert len(evidence_calls) >= 2
+    for index in range(205):
+        marker = f"KEY-EVIDENCE-{index}:"
+        assert marker in memory.body
+        assert sum(marker in call.prefix for call in evidence_calls) == 1
+    assert all(call.timeout_override == 420.0 for call in model.calls)
+    assert all(len(_request_body(call)) <= 25_000 for call in model.calls)
+    ledger = EvidenceLedger(tmp_path)
+    assert report.last_evidence_id == ledger.records("long")[-1].evidence_id
+    assert DreamConsolidator(tmp_path, model).dream_topic("long").status == "skipped_no_new_evidence"
+
+
+def test_evidence_no_change_keeps_new_fact_and_failure_does_not_acknowledge_it(tmp_path: Path) -> None:
+    original = _seed_long_topic(tmp_path)
+    fact = "KEY-EVIDENCE: rotation policy requires approval."
+    _append_test_evidence(tmp_path, fact, 0)
+
+    def failing_handler(request: ReaderRequest) -> ReaderResponse | None:
+        if "EVIDENCE PASS " in request.prefix:
+            return ReaderResponse(answer="not valid JSON", model="broken-model")
+        return None
+
+    failed = DreamConsolidator(tmp_path, _ChunkDreamModel(handler=failing_handler)).dream_topic("long")
+    assert failed.status == "error"
+    assert FileTopicStore(tmp_path).get_topic("long").body == original
+
+    def no_change_handler(request: ReaderRequest) -> ReaderResponse | None:
+        if "EVIDENCE PASS " in request.prefix or "FINAL MERGE PASS:" in request.prefix:
+            return _dream_response("ignored", action="no_change", pruned_count=99)
+        return None
+
+    model = _ChunkDreamModel(handler=no_change_handler)
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "consolidated"
+    assert report.evidence_count == 1
+    assert fact in memory.body
+    assert all(f"KEY-{index}:" in memory.body for index in range(1, 4))
+    assert report.pruned_count == 3
+    assert report.after_version == 2
+
+
+def test_single_oversized_evidence_fact_is_split_without_loss(tmp_path: Path) -> None:
+    TopicAdminService(tmp_path).create_topic("long", "Long", (), "- KEY-BASE: stored fact.\n")
+    fact = "KEY-LARGE: " + "unique durable text " * 2_000
+    _append_test_evidence(tmp_path, fact, 0)
+
+    def handler(request: ReaderRequest) -> ReaderResponse:
+        return _dream_response("", action="no_change", pruned_count=0)
+
+    model = _ChunkDreamModel(handler=handler)
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    evidence_calls = [call for call in model.calls if "EVIDENCE PASS " in call.prefix]
+    assert len(evidence_calls) >= 3
+    fragments = []
+    for call in evidence_calls:
+        block = call.prefix.split("NEW EVIDENCE:\n", 1)[1].split("\nEND NEW EVIDENCE", 1)[0]
+        assert len(block) <= 18_000
+        fragments.append(block.split("] ", 1)[1])
+    assert "".join(fragments) == fact
+    assert report.status == "consolidated"
+    assert report.evidence_count == 1
+    assert FileTopicStore(tmp_path).get_topic("long").metadata.version == 2
+
+
+def test_reader_uses_explicit_zero_override_instead_of_truthiness_fallback() -> None:
+    captured: list[float] = []
+
+    def transport(_request: Request, timeout: float) -> bytes:
+        captured.append(timeout)
+        return b'{"choices":[{"message":{"content":"answer"}}]}'
+
+    reader = OpenAICompatibleReader(
+        endpoint="http://reader.invalid/v1", model="fixture", timeout=19.0, transport=transport,
+    )
+    reader.read(ReaderRequest("prefix", "question", timeout_override=0.0))
+    assert captured == [0.0]
+
+
+def test_normal_dream_uses_configured_timeout_without_chunking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS", "290.25")
+    _seed_workspace(tmp_path)
+    model = _SmartStubModel()
+    report = DreamConsolidator(tmp_path, model).dream_topic("infra")
+    assert report.status == "consolidated"
+    assert len(model.calls) == 1
+    assert model.calls[0].timeout_override == 290.25
+    assert "CHUNK PASS " not in model.calls[0].prefix
+    assert "FINAL MERGE PASS:" not in model.calls[0].prefix
+
+
+def test_large_dream_preview_has_no_commit_or_committed_watermark(tmp_path: Path) -> None:
+    original = _seed_long_topic(tmp_path)
+    model = _ChunkDreamModel()
+    consolidator = DreamConsolidator(tmp_path, model)
+    preview = consolidator.dream_topic("long", dry_run=True)
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert preview.status == "dry_run"
+    assert preview.dry_run is True
+    assert (preview.before_version, preview.after_version) == (1, 1)
+    assert memory.body == original
+    assert memory.metadata.version == 1
+    assert not list((tmp_path / "topics/long/versions").glob("*-memory.md"))
+    committed = consolidator.dream_topic("long")
+    assert committed.status == "consolidated"
+    assert len(model.calls) == 8
+    assert FileTopicStore(tmp_path).get_topic("long").metadata.version == 2
+
+
+def test_unchanged_body_above_output_limit_can_be_acknowledged_losslessly(tmp_path: Path) -> None:
+    original = "KEY-LARGE: " + "x" * 210_000
+    TopicAdminService(tmp_path).create_topic("long", "Long", (), original)
+    model = _ChunkDreamModel(handler=lambda request: _dream_response(
+        "", action="no_change", pruned_count=0,
+    ))
+    report = DreamConsolidator(tmp_path, model).dream_topic("long")
+    memory = FileTopicStore(tmp_path).get_topic("long")
+    assert report.status == "no_change"
+    assert memory.body == original
+    assert memory.metadata.version == 1
+    assert "".join(_request_body(call) for call in model.calls) == original
+    assert all(len(_request_body(call)) <= 18_000 for call in model.calls)

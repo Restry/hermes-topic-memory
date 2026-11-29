@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping, get_args
 
 ActivityAction = Literal[
-    "recall", "remember", "dream", "bind_topic", "list_topics", "whoami",
+    "recall", "remember", "dream", "core_dream", "bind_topic", "list_topics", "whoami",
     "topic_create", "topic_edit", "topic_append", "topic_rollback", "topic_archive",
     "topic_restore", "topic_trash", "topic_delete", "core_init", "core_edit",
     "core_rollback", "auth_failed", "sso_login", "sso_logout", "key_create", "key_revoke",
@@ -43,7 +43,7 @@ _META_KEYS = frozenset({
     "previous_version", "target_version", "before_version", "after_version",
     "route_source", "cache", "source_agent", "status", "result_source",
     "query_chars", "fact_chars", "answer_chars", "body_chars", "size_chars",
-    "before_chars", "after_chars", "topic_count", "error_count", "skipped_count",
+    "before_chars", "after_chars", "topic_count", "source_topics_count", "error_count", "skipped_count",
     "no_fact_count", "consolidated_count", "evidence_count", "pruned_count",
     "merged_count", "conflicts_resolved", "dry_run", "force", "method", "path",
     "http_status", "error_code", "key_id",
@@ -269,7 +269,7 @@ class ActivityLedger:
                 if record.topic_id is not None:
                     record_topics.add(record.topic_id)
                 if not record_topics and record.action in (
-                    "recall", "remember", "dream", "bind_topic", "list_topics",
+                    "recall", "remember", "dream", "core_dream", "bind_topic", "list_topics",
                 ):
                     continue
                 if not record_topics.issubset(allowed_topics):

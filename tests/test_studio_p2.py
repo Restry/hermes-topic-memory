@@ -150,12 +150,9 @@ def test_typography_uses_tabular_counts_and_a_readable_prose_measure(studio_asse
     css = studio_assets["styles.css"]
     for selector in (".stat-pill strong", ".sidebar-count", ".pill", "time", ".md-date"):
         assert re.search(r"font-variant-numeric\s*:\s*tabular-nums", _css_declarations(css, selector)), selector
-    prose = [
-        declarations for selectors, declarations in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
-        if ".pretty-body" in selectors and re.search(r"max-width\s*:\s*72ch", declarations)
-    ]
-    assert prose
-    assert any(re.search(r"overflow-wrap\s*:\s*break-word", declarations) for declarations in prose)
+    prose = _css_declarations(css, ".md-p")
+    assert re.search(r"max-width\s*:\s*72ch", prose)
+    assert re.search(r"overflow-wrap\s*:\s*break-word", prose)
 
 
 def test_mobile_controls_prevent_ios_input_zoom(studio_assets: dict[str, str]) -> None:

@@ -327,7 +327,7 @@ def test_reopened_ledger_tightens_existing_read_permissions(tmp_path: Path) -> N
 
 def test_activity_enumerations_match_the_public_schema() -> None:
     assert set(get_args(ActivityAction)) == {
-        "recall", "remember", "dream", "bind_topic", "list_topics", "whoami",
+        "recall", "remember", "dream", "core_dream", "bind_topic", "list_topics", "whoami",
         "topic_create", "topic_edit", "topic_append", "topic_rollback", "topic_archive",
         "topic_restore", "topic_trash", "topic_delete", "core_init", "core_edit",
         "core_rollback", "auth_failed", "sso_login", "sso_logout", "key_create", "key_revoke",

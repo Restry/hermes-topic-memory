@@ -464,6 +464,7 @@ class PanelApplication:
             ("api", "v1", "remember"): ("POST", "remember"),
             ("api", "v1", "topics", "bind"): ("POST", "bind_topic"),
             ("api", "v1", "dream"): ("POST", "dream"),
+            ("api", "v1", "core", "dream"): ("POST", "core_dream"),
         }
         route = routes.get(path)
         if route is None:
@@ -931,8 +932,10 @@ class PanelApplication:
         if not reports_dir.is_dir():
             return []
         items: list[dict[str, Any]] = []
+        # Core Dream reports contain cross-topic proposals/diffs and use a different schema.
+        # Keep this legacy topic-only reader safe for every role and topic scope.
         for path in sorted(reports_dir.glob("*.jsonl")):
-            if path.name.startswith(".") or (
+            if path.name == "core-dream.jsonl" or path.name.startswith(".") or (
                 principal.allowed_topics is not None and path.stem not in principal.allowed_topics
             ):
                 continue
@@ -944,8 +947,8 @@ class PanelApplication:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(entry, dict) and (
-                    principal.allowed_topics is None or entry.get("topic_id") in principal.allowed_topics
+                if isinstance(entry, dict) and _safe_activity_topic(entry.get("topic_id")) is not None and (
+                    principal.allowed_topics is None or entry["topic_id"] in principal.allowed_topics
                 ):
                     items.append(entry)
         items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
@@ -1427,6 +1430,8 @@ def _safe_activity_path(raw_path: str) -> str:
         return "/" + "/".join(path)
     if path == ("api", "v1", "topics", "bind"):
         return "/api/v1/topics/bind"
+    if path == ("api", "v1", "core", "dream"):
+        return "/api/v1/core/dream"
     if len(path) == 2 and path[0] == "api" and path[1] in {"overview", "topics", "questions", "activities", "dreams", "runtime", "core-memory", "recycle-bin"}:
         return "/" + "/".join(path)
     if len(path) == 3 and path[:2] == ("api", "core-memory") and path[2] in {"body", "versions", "initialize", "replace", "rollback"}:

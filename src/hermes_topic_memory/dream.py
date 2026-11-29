@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
+import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -24,7 +26,46 @@ from .updater import append_update_audit
 _MAX_BODY_CHARS = 200_000
 _MAX_SUMMARY_CHARS = 160
 _MAX_EVIDENCE_ITEMS = 200
+_CHUNK_THRESHOLD_CHARS = 25_000
+_CHUNK_BODY_CHARS = 18_000
 _CODE_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+", re.MULTILINE)
+
+
+def _dream_timeout_seconds() -> float:
+    value = os.environ.get("HERMES_TOPIC_MEMORY_DREAM_TIMEOUT_SECONDS")
+    if value is not None:
+        try:
+            timeout = float(value)
+        except ValueError:
+            pass
+        else:
+            if math.isfinite(timeout) and timeout > 0:
+                return timeout
+    return 240.0
+
+
+def _split_markdown_chunks(body: str, max_chars: int) -> tuple[str, ...]:
+    """Split without losing bytes, preferring headings, then complete lines."""
+    if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars <= 0:
+        raise ValueError("max_chars must be a positive integer")
+    chunks: list[str] = []
+    start = 0
+    while start < len(body):
+        end = min(start + max_chars, len(body))
+        if end < len(body):
+            heading_end = None
+            for match in _MARKDOWN_HEADING.finditer(body, start + 1, end + 1):
+                heading_end = match.start()
+            line_end = body.rfind("\n", start, end)
+            if heading_end is not None:
+                end = heading_end
+            elif line_end >= start:
+                end = line_end + 1
+        chunks.append(body[start:end])
+        start = end
+    return tuple(chunks)
+
 
 DreamStatus = Literal[
     "consolidated",
@@ -161,21 +202,11 @@ class DreamConsolidator:
         new_records = _slice_since_watermark(
             all_records, last_watermark[1] if last_watermark else None
         )
-        if len(new_records) > _MAX_EVIDENCE_ITEMS:
-            new_records = new_records[-_MAX_EVIDENCE_ITEMS:]
 
         # Phase 3: read-only LLM consolidation outside the write lock.
-        prefix = _build_dream_prompt(topic_id, before_body, new_records, now[:10])
+        timeout = _dream_timeout_seconds()
         try:
-            response = self.model.read(
-                ReaderRequest(
-                    prefix=prefix,
-                    question="Consolidate this topic memory and return strict JSON only.",
-                )
-            )
-            if not isinstance(response, ReaderResponse):
-                raise ValueError("dream model must return ReaderResponse")
-            proposal = _parse_dream_output(response.answer)
+            proposal = self._consolidate_body(topic_id, before_body, new_records, now[:10], timeout)
         except Exception as error:
             report = DreamReport(
                 topic_id=topic_id,
@@ -240,7 +271,10 @@ class DreamConsolidator:
                 raise TopicStateError(
                     f"topic is read-only in state {current.metadata.state}: {topic_id}"
                 )
-            if current.metadata.version != before_version:
+            if (
+                current.metadata.version != before_version
+                or current.metadata.content_fingerprint != memory.metadata.content_fingerprint
+            ):
                 report = DreamReport(
                     topic_id=topic_id,
                     status="aborted_concurrent_write",
@@ -271,6 +305,7 @@ class DreamConsolidator:
                         topic_id,
                         effective_body,
                         expected_version=before_version,
+                        expected_fingerprint=memory.metadata.content_fingerprint,
                     )
                 except ConcurrentTopicUpdateError:
                     report = DreamReport(
@@ -340,6 +375,114 @@ class DreamConsolidator:
             )
             self._append_report(report)
             return report
+
+    def _request_proposal(
+        self,
+        topic_id: str,
+        body: str,
+        evidence: tuple[EvidenceRecord, ...],
+        today_iso: str,
+        timeout: float,
+        *,
+        instructions: str = "",
+    ) -> dict[str, Any]:
+        response = self.model.read(
+            ReaderRequest(
+                prefix=_build_dream_prompt(topic_id, body, evidence, today_iso) + instructions,
+                question="Consolidate this topic memory and return strict JSON only.",
+                timeout_override=timeout,
+            )
+        )
+        if not isinstance(response, ReaderResponse):
+            raise ValueError("dream model must return ReaderResponse")
+        return _parse_dream_output(response.answer)
+
+    def _consolidate_body(
+        self,
+        topic_id: str,
+        before_body: str,
+        evidence: tuple[EvidenceRecord, ...],
+        today_iso: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        evidence_batches = _batch_dream_evidence(evidence)
+        if len(before_body) <= _CHUNK_THRESHOLD_CHARS and len(evidence_batches) <= 1:
+            return self._request_proposal(topic_id, before_body, evidence, today_iso, timeout)
+
+        pieces: list[tuple[str, bool]] = []
+        proposals: list[dict[str, Any]] = []
+        chunks = _split_markdown_chunks(before_body, _CHUNK_BODY_CHARS)
+        for index, chunk in enumerate(chunks, start=1):
+            proposal = self._request_proposal(
+                topic_id, chunk, (), today_iso, timeout,
+                instructions=(
+                    f"CHUNK PASS {index}/{len(chunks)}: This is only a fragment of the topic. "
+                    "Preserve every durable/key fact, identifier, decision, constraint, and dated "
+                    "update in this fragment; do not omit facts merely to meet a length target. "
+                    "Do not infer that facts absent from this fragment have been removed. "
+                    "A heading or long line may continue in the next fragment. "
+                    "Report counts only for changes performed in this pass.\n"
+                ),
+            )
+            changed = proposal["action"] == "consolidate"
+            pieces.append((proposal["new_body"] if changed else chunk, not changed))
+            proposals.append(proposal)
+
+        for index, batch in enumerate(evidence_batches, start=1):
+            proposal = self._request_proposal(
+                topic_id, "", batch, today_iso, timeout,
+                instructions=(
+                    f"EVIDENCE PASS {index}/{len(evidence_batches)}: Extract all durable/key "
+                    "facts from this batch, preserving identifiers and dated updates. "
+                    "These are new authoritative facts to combine with the topic fragments. "
+                    "Do not drop facts to meet a length target. Report only this pass's changes.\n"
+                ),
+            )
+            # A no_change response must not silently acknowledge and discard new evidence.
+            evidence_body = (
+                proposal["new_body"] if proposal["action"] == "consolidate"
+                else "\n".join(_dream_evidence_line(item) for item in batch) + "\n"
+            )
+            pieces.append((evidence_body, False))
+            proposals.append(proposal)
+
+        combined = _combine_dream_pieces(pieces)
+        summary = next((item["summary"] for item in proposals if item["summary"]), "")
+        if combined.strip() != before_body.strip() and len(combined) <= _CHUNK_THRESHOLD_CHARS:
+            final = self._request_proposal(
+                topic_id, combined, (), today_iso, timeout,
+                instructions=(
+                    "FINAL MERGE PASS: CURRENT MEMORY contains the consolidated fragments "
+                    "and new dated evidence, not the original topic. Preserve every durable/key "
+                    "fact across all fragments; merge duplicates and resolve contradictions "
+                    "using newer dated evidence. Do not truncate facts to meet a length target. "
+                    "Counts describe ONLY additional changes in this final pass, not prior passes. "
+                    "no_change means retain this combined CURRENT MEMORY verbatim.\n"
+                ),
+            )
+            if final["action"] == "consolidate":
+                combined = final["new_body"]
+            summary = final["summary"] or summary
+            proposals.append(final)
+
+        # Large intermediate outputs stay as a complete combination rather than an
+        # unbounded final request or a lossy truncation. Any failed pass aborts before commit.
+        if combined.strip() != before_body.strip() and len(combined) > _MAX_BODY_CHARS:
+            raise ValueError("combined dream body exceeds maximum allowed length")
+        changed_proposals = [item for item in proposals if item["action"] == "consolidate"]
+        changed = combined.strip() != before_body.strip()
+        return {
+            "action": "consolidate" if changed else "no_change",
+            "summary": summary,
+            "new_body": combined,
+            "changes": list(dict.fromkeys(
+                change for item in changed_proposals for change in item["changes"]
+            )) if changed else [],
+            **{
+                key: sum(item[key] for item in changed_proposals) if changed else 0
+                for key in ("pruned_count", "merged_count", "conflicts_resolved")
+            },
+        }
 
     def dream_all(
         self,
@@ -438,19 +581,60 @@ def _slice_since_watermark(
     return records
 
 
+def _dream_evidence_line(item: EvidenceRecord) -> str:
+    text = item.fact or item.user_text or ""
+    agent = item.source_agent or "unknown"
+    return f"- [{item.created_at} | id={item.evidence_id} | agent={agent}] {text}"
+
+
+def _batch_dream_evidence(
+    evidence: tuple[EvidenceRecord, ...],
+) -> tuple[tuple[EvidenceRecord, ...], ...]:
+    batches: list[tuple[EvidenceRecord, ...]] = []
+    pending: list[EvidenceRecord] = []
+    pending_chars = 0
+    for item in evidence:
+        text = item.fact or item.user_text or ""
+        overhead = len(_dream_evidence_line(replace(item, fact="", user_text=""))) + 1
+        available = _CHUNK_BODY_CHARS - overhead
+        if available <= 0:
+            raise ValueError("evidence metadata exceeds dream chunk limit")
+        fragments = _split_markdown_chunks(text, available) or ("",)
+        for fragment in fragments:
+            part = replace(item, fact=fragment, user_text=fragment)
+            size = overhead + len(fragment)
+            if pending and (
+                len(pending) >= _MAX_EVIDENCE_ITEMS or pending_chars + size > _CHUNK_BODY_CHARS
+            ):
+                batches.append(tuple(pending))
+                pending = []
+                pending_chars = 0
+            pending.append(part)
+            pending_chars += size
+    if pending:
+        batches.append(tuple(pending))
+    return tuple(batches)
+
+
+def _combine_dream_pieces(pieces: list[tuple[str, bool]]) -> str:
+    parts: list[str] = []
+    previous_unchanged = False
+    for body, unchanged in pieces:
+        if parts and not (previous_unchanged and unchanged):
+            if not parts[-1].endswith("\n") and not body.startswith("\n"):
+                parts.append("\n")
+        parts.append(body)
+        previous_unchanged = unchanged
+    return "".join(parts)
+
+
 def _build_dream_prompt(
     topic_id: str,
     current_body: str,
     evidence: tuple[EvidenceRecord, ...],
     today_iso: str,
 ) -> str:
-    ev_lines: list[str] = []
-    for item in evidence:
-        text = item.fact or item.user_text or ""
-        agent = item.source_agent or "unknown"
-        ev_lines.append(
-            f"- [{item.created_at} | id={item.evidence_id} | agent={agent}] {text}"
-        )
+    ev_lines = [_dream_evidence_line(item) for item in evidence]
     evidence_block = "\n".join(ev_lines) if ev_lines else "(no new evidence since last dream)"
     return (
         "DREAM MEMORY CONSOLIDATION RULES:\n"
@@ -461,6 +645,7 @@ def _build_dream_prompt(
         "3. Prune one-off status chatter, ephemeral build logs, and stale debugging notes.\n"
         "4. Convert relative time expressions ('yesterday', 'last week') into absolute YYYY-MM-DD dates using evidence timestamps.\n"
         "5. Never invent facts not grounded in CURRENT MEMORY or NEW EVIDENCE.\n"
+        "Preserve all durable/key facts, identifiers, decisions, constraints, and dated updates; never omit them merely to shorten the memory.\n"
         "6. Produce a crisp one-line catalog summary (<= 160 chars) describing what this topic covers.\n"
         "Return strict JSON ONLY with exactly these keys:\n"
         '{"action":"consolidate"|"no_change","summary":"...","new_body":"...",'

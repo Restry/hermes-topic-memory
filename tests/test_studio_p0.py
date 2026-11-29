@@ -241,7 +241,7 @@ def test_activity_filters_cover_public_actions_sources_and_localized_statuses(st
         "", "recall", "remember", "dream", "bind_topic", "list_topics", "whoami",
         "topic_create", "topic_edit", "topic_append", "topic_rollback", "topic_archive",
         "topic_restore", "topic_trash", "topic_delete", "core_init", "core_edit",
-        "core_rollback", "auth_failed", "sso_login", "sso_logout",
+        "core_rollback", "core_dream", "auth_failed", "sso_login", "sso_logout",
         "key_create", "key_revoke",
     }
     assert all(label and label != value for value, label in actions.items() if value)

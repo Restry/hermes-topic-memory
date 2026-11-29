@@ -192,7 +192,7 @@ def test_backend_error_is_sanitized_in_public_error_and_activity(
 
 
 def test_unknown_tool_keeps_existing_error_and_is_not_supported_by_enum(service: MemoryService) -> None:
-    assert {tool["name"] for tool in tool_definitions()} == {"whoami", "recall", "remember", "list_topics", "bind_topic", "dream"}
+    assert {tool["name"] for tool in tool_definitions()} == {"whoami", "recall", "remember", "list_topics", "bind_topic", "dream", "core_dream"}
     with pytest.raises(MemoryServiceError) as caught:
         service.call("topic_edit", {}, source="mcp")
     assert caught.value.code == "unknown_tool"

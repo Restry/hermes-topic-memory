@@ -8,6 +8,7 @@ from typing import Any
 
 from .activity_log import ActivityLedger, ActivityRecord, ActivityStatus
 from .cache import QuestionCache
+from .core_dream import CoreDreamConsolidator
 from .core_memory import CoreMemoryService
 from .dream import DreamConsolidator
 from .engine import RecallEngine, RecallFailure, RecallResult
@@ -92,6 +93,12 @@ _TOOL_DEFINITIONS = (
         },
         (),
     ),
+    (
+        "core_dream",
+        "Consolidate owner-level Core / WhoAmI memory across all active topics (admin only). Preview with dry_run before applying.",
+        {"dry_run": {"type": "boolean"}, "force": {"type": "boolean"}},
+        (),
+    ),
 )
 
 
@@ -126,6 +133,7 @@ class MemoryService:
         self.core = CoreMemoryService(self.root)
         self.remember_service = RememberService(self.root)
         self.dream_consolidator = DreamConsolidator(self.root, reader)
+        self.core_dream_consolidator = CoreDreamConsolidator(self.root, reader)
 
     def call(
         self, name: str, arguments: Any, *, source: QuerySource = "mcp", actor: str = "anonymous",
@@ -186,7 +194,12 @@ class MemoryService:
         principal: Principal | None = None,
     ) -> dict[str, Any]:
         try:
-            require_role(principal, "write" if name in {"remember", "bind_topic", "dream"} else "read")
+            require_role(
+                principal,
+                "admin" if name == "core_dream" else (
+                    "write" if name in {"remember", "bind_topic", "dream"} else "read"
+                ),
+            )
             if name == "whoami":
                 memory = self.core.get_optional()
                 if memory is None:
@@ -197,6 +210,12 @@ class MemoryService:
                         "notice": {"code": "core_memory_uninitialized", "message": "Core memory is not initialized."},
                     }
                 return {"status": "initialized", "body": memory.body, "version": memory.metadata.version}
+            if name == "core_dream":
+                # An explicit admin operation spans the full corpus, not the key's topic allowlist.
+                report = self.core_dream_consolidator.dream_core(
+                    dry_run=arguments.get("dry_run", False), force=arguments.get("force", False)
+                ).to_dict()
+                return _public_dream_result(report)
             if name == "list_topics":
                 return {
                     "topics": [
@@ -507,7 +526,7 @@ def _activity_status(name: str, result: dict[str, Any]) -> ActivityStatus:
         return "error"
     if raw_status in {"no_fact", "duplicate", "skipped"}:
         return raw_status
-    if raw_status in {"uninitialized", "no_change", "skipped_no_new_evidence"}:
+    if raw_status in {"uninitialized", "no_change", "skipped_no_new_evidence", "skipped_no_changes"}:
         return "skipped"
     if name == "dream" and "reports" in result:
         if not reports or all(item.get("status") in {"no_change", "skipped_no_new_evidence"} for item in reports):
@@ -525,7 +544,7 @@ def _activity_metadata(
                 meta[key] = len(arguments[field])
         if name == "remember" and isinstance(arguments.get("source_agent"), str):
             meta["source_agent"] = _activity_label(arguments["source_agent"], 160)
-        if name == "dream":
+        if name in {"dream", "core_dream"}:
             for key in ("force", "dry_run"):
                 if isinstance(arguments.get(key), bool):
                     meta[key] = arguments[key]
@@ -541,7 +560,7 @@ def _activity_metadata(
     if isinstance(version, int) and not isinstance(version, bool):
         meta["version"] = version
     for key in ("before_version", "after_version", "before_chars", "after_chars", "evidence_count",
-                "pruned_count", "merged_count", "conflicts_resolved"):
+                "pruned_count", "merged_count", "conflicts_resolved", "source_topics_count"):
         if isinstance(result.get(key), int) and not isinstance(result[key], bool):
             meta[key] = result[key]
     for key in ("body", "capsule"):
@@ -557,7 +576,7 @@ def _activity_metadata(
         meta["cache"] = result["source"] == "cache"
     if result.get("status") in {
         "answered", "initialized", "uninitialized", "remembered", "duplicate", "no_fact", "error",
-        "consolidated", "no_change", "dry_run", "skipped_no_new_evidence", "aborted_concurrent_write",
+        "consolidated", "no_change", "dry_run", "skipped_no_new_evidence", "skipped_no_changes", "aborted_concurrent_write",
     }:
         meta["status"] = result["status"]
     selected = result.get("selected_topics")
@@ -582,6 +601,8 @@ def _activity_metadata(
         if len(result["topics"]) <= 8:
             meta["topic_ids"] = [item["topic_id"] for item in result["topics"]]
         meta["topic_count"] = len(result["topics"])
+    if name == "core_dream":
+        topic_id = None
     return meta, topic_id
 
 
